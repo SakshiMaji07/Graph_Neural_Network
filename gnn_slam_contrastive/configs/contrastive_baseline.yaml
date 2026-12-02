@@ -1,0 +1,58 @@
+experiment:
+  name: contrastive_baseline
+  seed: 42
+
+data:
+  train_dir: data/train
+  val_dir: data/val
+  test_dir: data/test
+  num_hypotheses: 5
+
+augmentation:
+  node_drop_p: 0.1
+  edge_drop_p: 0.1
+  feature_mask_p: 0.1
+  feature_noise_std: 0.02
+  noise_columns: null
+  protected_columns: [0]
+  min_nodes: 3
+
+model:
+  gnn:
+    type: sage
+    input_dim: 8
+    hidden_dim: 128
+    embedding_dim: 128
+    num_layers: 3
+    dropout: 0.2
+    activation: relu
+  pooling:
+    type: mean_max
+  projection:
+    hidden_dim: 128
+    out_dim: 64
+    num_layers: 2
+
+loss:
+  temperature: 0.2
+  same_scene_policy: exclude
+
+training:
+  batch_size: 64
+  epochs: 100
+  lr: 0.001
+  weight_decay: 0.00001
+  early_stopping_patience: 15
+
+consensus:
+  metric: cosine
+  aggregation: mean
+
+baselines:
+  random_runs: 100
+  pose_sigma_t: 1.0
+  pose_sigma_r: 1.0
+
+paths:
+  checkpoint_dir: checkpoints
+  results_dir: results
