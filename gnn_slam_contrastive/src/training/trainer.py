@@ -13,7 +13,11 @@ from torch.optim import Adam, AdamW, Optimizer
 from torch.optim.lr_scheduler import ReduceLROnPlateau, StepLR
 from torch.utils.data import DataLoader
 
-from src.evaluation.diagnostics import collapse_stats
+from src.evaluation.diagnostics import (
+    collapse_stats,
+    collect_scene_embeddings,
+    representation_report,
+)
 from src.losses.info_nce import InfoNCELoss
 
 
@@ -70,6 +74,8 @@ class Trainer:
         verbose: bool = True,
         train_generator: torch.Generator | None = None,
         val_generator: torch.Generator | None = None,
+        val_scene_dataset: Optional[Any] = None,
+        diag_every: int = 5,
     ) -> None:
         if seed is not None:
             set_seed(seed)
@@ -125,6 +131,12 @@ class Trainer:
             "mean_dim_std": [],
             "min_dim_std": [],
             "effective_rank": [],
+            "z_effective_rank": [],
+            "p_effective_rank": [],
+            "z_mean_dim_std": [],
+            "z_min_dim_std": [],
+            "p_mean_dim_std": [],
+            "p_min_dim_std": [],
         }
         self._last_train_stats: dict[str, float] = {}
         self._last_val_stats: dict[str, float] = {}
@@ -133,6 +145,12 @@ class Trainer:
         self.train_generator = train_generator
         self.val_generator = val_generator
 
+        self.val_scene_dataset = val_scene_dataset
+        self.diag_every = int(diag_every)
+
+        if self.diag_every < 1:
+            raise ValueError("diag_every must be at least 1.")
+        
         self._log(f"Trainer initialized on device: {self.device}")
         self._log(f"Optimizer: {type(self.optimizer).__name__}")
         self._log(f"Criterion: {type(self.criterion).__name__}")
@@ -409,14 +427,40 @@ class Trainer:
             train_loss = self.train_epoch()
             val_loss = self.validate_epoch()
 
+            # Representation diagnostics on unaugmented validation graphs.
+            representation_stats = {}
+
+            if self.val_scene_dataset is not None and (
+                (epoch + 1) % self.diag_every == 0 or epoch == 0
+            ):
+                z, p = collect_scene_embeddings(
+                    self.model,
+                    self.val_scene_dataset,
+                    self.device,
+                )
+
+                representation_stats = representation_report(z, p)
+
+                if representation_stats["z_mean_dim_std"] < 1e-3:
+                    warnings.warn(
+                        "Encoder representation z may have collapsed.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+
+                # Restore training mode after diagnostic evaluation.
+                self.model.train()
+
             self.current_epoch = epoch + 1
             epoch_stats = {
                 **self._last_val_stats,
                 **self._last_val_collapse,
+                **representation_stats,
             }
             self.training_history["train_loss"].append(train_loss)
             self.training_history["val_loss"].append(val_loss)
             self.training_history["lr"].append(self._current_lr())
+            
             for key in (
                 "pos_sim_mean",
                 "neg_sim_mean",
@@ -426,6 +470,18 @@ class Trainer:
                 "effective_rank",
             ):
                 self.training_history[key].append(epoch_stats.get(key, float("nan")))
+
+            for key in (
+                "z_effective_rank",
+                "p_effective_rank",
+                "z_mean_dim_std",
+                "z_min_dim_std",
+                "p_mean_dim_std",
+                "p_min_dim_std",
+            ):
+                self.training_history[key].append(
+                    epoch_stats.get(key, float("nan"))
+                )
 
             epoch_metrics = {
                 "epoch": self.current_epoch,

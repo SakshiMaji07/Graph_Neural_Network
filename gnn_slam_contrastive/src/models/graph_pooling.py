@@ -134,7 +134,14 @@ def scatter_max(x: torch.Tensor, batch: torch.Tensor, dim_size: int) -> torch.Te
     """Compute max aggregation within each graph in a batch."""
 
     out = x.new_full((dim_size, x.size(-1)), float("-inf"), device=x.device, dtype=x.dtype)
-    out = out.index_scatter(0, batch, x, reduce="amax")
+    index = batch.unsqueeze(-1).expand_as(x)
+    out.scatter_reduce_(
+        0,
+        index,
+        x,
+        reduce="amax",
+        include_self=True,
+    )
     return out
 
 

@@ -1,16 +1,17 @@
-"""Evaluation metrics for continuous graph similarity and five-way hypothesis selection.
+"""Evaluation metrics for similarity ranking and hypothesis selection.
 
-This module provides regression and ranking metrics for Siamese graph-matching models.
+This module provides regression, ranking, and paired-comparison metrics.
 The functions intentionally return plain Python floats so they are easy to log, serialize,
 report, and compare across training and evaluation runs.
 
 The continuous metrics operate on 1D arrays of paired predictions and targets.
-The selection metrics operate on 2D arrays of shape ``[B, 5]`` where each row contains
-five hypothesis scores for a single sample.
+The selection metrics operate on score matrices of shape ``[S, K]``.
 """
 
 from __future__ import annotations
 
+import math
+from fractions import Fraction
 from typing import Any
 
 import numpy as np
@@ -47,6 +48,51 @@ def _as_numpy_2d(values: Any, *, name: str) -> np.ndarray:
         raise ValueError(f"{name} must be a 2D tensor/array, got shape {array.shape}.")
 
     return np.asarray(array, dtype=np.float64)
+
+
+def _as_metric_vector(values: Any, *, name: str) -> np.ndarray:
+    """Convert a non-empty numeric per-scene vector to finite float64 values."""
+    if isinstance(values, torch.Tensor):
+        array = values.detach().cpu().numpy()
+    else:
+        array = np.asarray(values)
+    if array.ndim != 1:
+        raise ValueError(f"{name} must be a 1D array, got shape {array.shape}.")
+    if array.size == 0:
+        raise ValueError(f"{name} cannot be empty.")
+    if array.dtype.kind not in "biuf":
+        raise TypeError(f"{name} must contain real numeric or boolean values.")
+    result = np.asarray(array, dtype=np.float64)
+    if not np.isfinite(result).all():
+        raise ValueError(f"{name} must contain only finite values.")
+    return result
+
+
+def _as_index_vector(values: Any, *, name: str) -> np.ndarray:
+    """Convert a non-empty one-dimensional integer index vector."""
+    if isinstance(values, torch.Tensor):
+        array = values.detach().cpu().numpy()
+    else:
+        array = np.asarray(values)
+    if array.ndim != 1:
+        raise ValueError(f"{name} must be a 1D array, got shape {array.shape}.")
+    if array.size == 0:
+        raise ValueError(f"{name} cannot be empty.")
+    if not np.issubdtype(array.dtype, np.integer):
+        raise TypeError(f"{name} must contain integer indices.")
+    if np.any(array < 0):
+        raise ValueError(f"{name} indices must be non-negative.")
+    return array.astype(np.int64, copy=False)
+
+
+def _score_matrix(scores: Any) -> np.ndarray:
+    """Return a finite, non-empty score matrix using float64 values."""
+    matrix = _as_numpy_2d(scores, name="scores")
+    if matrix.shape[0] == 0 or matrix.shape[1] == 0:
+        raise ValueError("scores must contain at least one scene and one hypothesis.")
+    if not np.isfinite(matrix).all():
+        raise ValueError("scores must contain only finite values.")
+    return matrix
 
 
 def _validate_same_length(y_true: np.ndarray, y_pred: np.ndarray) -> None:
@@ -259,6 +305,51 @@ def _average_ranks_descending(row: np.ndarray) -> np.ndarray:
     return ranks
 
 
+def rank_of_best(scores: Any, target_best: Any) -> np.ndarray:
+    """Return each target-best hypothesis' 1-indexed, tie-aware rank.
+
+    Scores use the higher-is-better convention. Equal scores receive the average
+    of their occupied ranks.
+    """
+    matrix = _score_matrix(scores)
+    targets = _as_index_vector(target_best, name="target_best")
+    if targets.shape[0] != matrix.shape[0]:
+        raise ValueError(
+            "scores and target_best must have the same number of scenes; "
+            f"got {matrix.shape[0]} and {targets.shape[0]}."
+        )
+    if np.any(targets >= matrix.shape[1]):
+        raise ValueError(
+            f"target_best indices must be in [0, {matrix.shape[1]})."
+        )
+    ranks = np.empty(matrix.shape[0], dtype=np.float64)
+    for scene_index, row in enumerate(matrix):
+        ranks[scene_index] = _average_ranks_descending(row)[targets[scene_index]]
+    return ranks
+
+
+def top_k_accuracy(scores: Any, target_best: Any, k: int) -> float:
+    """Compute top-k accuracy using tie-aware average ranks and higher-is-better scores."""
+    matrix = _score_matrix(scores)
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)):
+        raise TypeError(f"k must be an integer, got {k!r}.")
+    if not 1 <= k <= matrix.shape[1]:
+        raise ValueError(f"k must be in [1, {matrix.shape[1]}], got {k!r}.")
+    return float(np.mean(rank_of_best(matrix, target_best) <= int(k)))
+
+
+def per_scene_correct(selected: Any, target_best: Any) -> np.ndarray:
+    """Return a boolean correctness value for each selected scene."""
+    selected_indices = _as_index_vector(selected, name="selected")
+    target_indices = _as_index_vector(target_best, name="target_best")
+    if selected_indices.shape != target_indices.shape:
+        raise ValueError(
+            "selected and target_best must have matching shapes; "
+            f"got {selected_indices.shape} and {target_indices.shape}."
+        )
+    return selected_indices == target_indices
+
+
 def mean_rank_of_best_hypothesis(target_scores: Any, predicted_scores: Any) -> float:
     """Compute the average rank of the ground-truth-best hypothesis.
 
@@ -311,23 +402,16 @@ def bootstrap_ci(
     alpha: float = 0.05,
     seed: int = 0,
 ) -> tuple[float, float, float]:
-    """Estimate top-1 accuracy and a scene-level percentile bootstrap CI.
+    """Estimate a per-scene metric mean and its percentile bootstrap CI.
 
-    Scenes are sampled with replacement so repeated hypotheses from one scene are
-    not treated as independent observations. ``per_scene_correct`` must be a non-empty
-    one-dimensional array of boolean or numeric 0/1 correctness values.
+    The historical argument name ``per_scene_correct`` is retained for compatibility,
+    but any finite real-valued per-scene metric is accepted. Scenes are resampled with
+    replacement, preserving each scene as the unit of analysis.
 
-    Returns the observed mean accuracy and the two-sided percentile interval at
+    Returns the observed mean metric and the two-sided percentile interval at
     confidence level ``1 - alpha``.
     """
-    correct = np.asarray(per_scene_correct)
-    if correct.ndim != 1:
-        raise ValueError(
-            "per_scene_correct must be a 1D array, "
-            f"got shape {correct.shape}."
-        )
-    if correct.size == 0:
-        raise ValueError("per_scene_correct cannot be empty.")
+    values = _as_metric_vector(per_scene_correct, name="per_scene metric")
     if isinstance(n_boot, bool) or not isinstance(n_boot, (int, np.integer)) or n_boot <= 0:
         raise ValueError(f"n_boot must be a positive integer, got {n_boot!r}.")
     if (
@@ -337,24 +421,116 @@ def bootstrap_ci(
         or not 0.0 < alpha < 1.0
     ):
         raise ValueError(f"alpha must be finite and in (0, 1), got {alpha!r}.")
-    is_numeric_correctness = np.issubdtype(correct.dtype, np.integer) or np.issubdtype(
-        correct.dtype, np.floating
-    )
-    if not is_numeric_correctness and correct.dtype != np.bool_:
-        raise TypeError("per_scene_correct must contain boolean or numeric 0/1 values.")
-    correct = np.asarray(correct, dtype=np.float64)
-    if not np.isfinite(correct).all() or not np.isin(correct, (0.0, 1.0)).all():
-        raise ValueError("per_scene_correct must contain only finite 0/1 values.")
-
     rng = np.random.default_rng(seed)
     bootstrap_means = np.empty(int(n_boot), dtype=np.float64)
-    scene_count = correct.size
+    scene_count = values.size
     for iteration in range(int(n_boot)):
         sample_indices = rng.integers(0, scene_count, size=scene_count)
-        bootstrap_means[iteration] = correct[sample_indices].mean()
+        bootstrap_means[iteration] = values[sample_indices].mean()
 
     low, high = np.quantile(bootstrap_means, [alpha / 2.0, 1.0 - alpha / 2.0])
-    return float(correct.mean()), float(low), float(high)
+    return float(values.mean()), float(low), float(high)
+
+
+def paired_bootstrap_diff(
+    correct_a: Any,
+    correct_b: Any,
+    n_boot: int = 10000,
+    seed: int = 0,
+) -> tuple[float, float, float]:
+    """Bootstrap the paired per-scene mean difference ``A - B``.
+
+    Each resample draws scene indices once and applies them to both methods,
+    preserving the pairing between their outcomes.
+    """
+    values_a = _as_metric_vector(correct_a, name="correct_a")
+    values_b = _as_metric_vector(correct_b, name="correct_b")
+    if values_a.shape != values_b.shape:
+        raise ValueError(
+            "correct_a and correct_b must have matching shapes; "
+            f"got {values_a.shape} and {values_b.shape}."
+        )
+    return bootstrap_ci(values_a - values_b, n_boot=n_boot, seed=seed)
+
+
+def _binary_vector(values: Any, *, name: str) -> np.ndarray:
+    vector = _as_metric_vector(values, name=name)
+    if not np.isin(vector, (0.0, 1.0)).all():
+        raise ValueError(f"{name} must contain only boolean or 0/1 values.")
+    return vector.astype(bool)
+
+
+def mcnemar_exact(correct_a: Any, correct_b: Any) -> dict[str, float | int]:
+    """Run a two-sided exact McNemar test on paired binary correctness values."""
+    values_a = _binary_vector(correct_a, name="correct_a")
+    values_b = _binary_vector(correct_b, name="correct_b")
+    if values_a.shape != values_b.shape:
+        raise ValueError(
+            "correct_a and correct_b must have matching shapes; "
+            f"got {values_a.shape} and {values_b.shape}."
+        )
+    a_only = int(np.count_nonzero(values_a & ~values_b))
+    b_only = int(np.count_nonzero(~values_a & values_b))
+    discordant = a_only + b_only
+    if discordant == 0:
+        p_value = 1.0
+    else:
+        lower_tail = sum(math.comb(discordant, index) for index in range(min(a_only, b_only) + 1))
+        p_value = min(
+            1.0,
+            float(Fraction(2 * lower_tail, 1 << discordant)),
+        )
+    return {"a_only": a_only, "b_only": b_only, "p_value": p_value}
+
+
+def wilcoxon_rank_diff(rank_a: Any, rank_b: Any) -> dict[str, float]:
+    """Compare paired per-scene ranks with a two-sided signed-rank test.
+
+    Zero differences are removed. Absolute differences receive average ranks,
+    with an exact sign-flip p-value for up to 30 nonzero differences and a
+    tie-aware normal approximation for larger samples.
+    """
+    values_a = _as_metric_vector(rank_a, name="rank_a")
+    values_b = _as_metric_vector(rank_b, name="rank_b")
+    if values_a.shape != values_b.shape:
+        raise ValueError(
+            "rank_a and rank_b must have matching shapes; "
+            f"got {values_a.shape} and {values_b.shape}."
+        )
+    differences = values_a - values_b
+    nonzero = differences != 0
+    differences = differences[nonzero]
+    if differences.size == 0:
+        return {"statistic": 0.0, "p_value": 1.0}
+
+    signed_ranks = _average_ranks(np.abs(differences))
+    positive_sum = float(signed_ranks[differences > 0].sum())
+    total_rank = float(signed_ranks.sum())
+    statistic = min(positive_sum, total_rank - positive_sum)
+    if differences.size <= 30:
+        scaled_ranks = np.rint(2.0 * signed_ranks).astype(np.int64)
+        total_scaled_rank = int(scaled_ranks.sum())
+        subset_counts = [0] * (total_scaled_rank + 1)
+        subset_counts[0] = 1
+        reachable = 0
+        for scaled_rank in scaled_ranks:
+            for subtotal in range(reachable, -1, -1):
+                subset_counts[subtotal + int(scaled_rank)] += subset_counts[subtotal]
+            reachable += int(scaled_rank)
+        observed_positive = int(np.rint(2.0 * positive_sum))
+        lower_tail = min(observed_positive, total_scaled_rank - observed_positive)
+        tail_count = sum(subset_counts[: lower_tail + 1])
+        p_value = min(
+            1.0,
+            float(Fraction(2 * tail_count, 1 << int(differences.size))),
+        )
+        return {"statistic": float(statistic), "p_value": p_value}
+
+    variance = float(np.square(signed_ranks).sum() / 4.0)
+    mean = total_rank / 2.0
+    z_score = abs(positive_sum - mean) / math.sqrt(variance)
+    p_value = math.erfc(z_score / math.sqrt(2.0))
+    return {"statistic": float(statistic), "p_value": float(p_value)}
 
 
 def per_position_selection_counts(selected: np.ndarray, K: int) -> np.ndarray:
@@ -412,7 +588,13 @@ __all__ = [
     "spearman_rank_correlation",
     "top1_selection_accuracy",
     "mean_rank_of_best_hypothesis",
+    "top_k_accuracy",
+    "rank_of_best",
+    "per_scene_correct",
     "bootstrap_ci",
+    "paired_bootstrap_diff",
+    "mcnemar_exact",
+    "wilcoxon_rank_diff",
     "per_position_selection_counts",
     "regression_metrics",
     "selection_metrics",

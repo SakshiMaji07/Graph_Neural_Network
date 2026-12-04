@@ -2,9 +2,11 @@ import pytest
 import torch
 
 from src.selection.consensus import (
+    consensus_from_distance,
     consensus_scores,
     consensus_select,
     pairwise_distances,
+    result_from_scores,
     select_medoid,
 )
 
@@ -13,7 +15,7 @@ from src.selection.consensus import (
     ("metric", "expected_distance"),
     [
         ("cosine", 1.0),
-        ("euclidean", 2.0),
+        ("euclidean", 5**0.5),
         ("l2_normalized_euclidean", 2**0.5),
     ],
 )
@@ -49,6 +51,37 @@ def test_select_medoid_resolves_ties_by_lowest_index() -> None:
     selected = select_medoid(scores)
 
     assert torch.equal(selected, torch.tensor([0, 1], dtype=torch.long))
+
+
+def test_result_from_scores_stably_ranks_and_reports_ties_and_margin() -> None:
+    scores = torch.tensor([[0.2, 0.1, 0.1], [3.0, 1.0, 2.0]])
+
+    result = result_from_scores(scores)
+
+    assert result.selected.tolist() == [1, 1]
+    assert result.ranking.tolist() == [[1, 2, 0], [1, 2, 0]]
+    assert result.tie_mask.tolist() == [True, False]
+    assert result.margin.tolist() == pytest.approx([0.0, 1.0])
+
+
+def test_consensus_from_distance_preserves_distances_and_uses_shared_result() -> None:
+    distances = torch.tensor(
+        [
+            [
+                [0.0, 1.0, 3.0],
+                [1.0, 0.0, 5.0],
+                [3.0, 5.0, 0.0],
+            ]
+        ]
+    )
+
+    result = consensus_from_distance(distances, aggregation="mean")
+
+    assert torch.equal(result.distances, distances)
+    assert torch.equal(result.scores, torch.tensor([[2.0, 3.0, 4.0]]))
+    assert result.ranking.tolist() == [[0, 1, 2]]
+    assert result.margin.tolist() == pytest.approx([1.0])
+    assert result.tie_mask.tolist() == [False]
 
 
 def test_consensus_select_returns_ranking_margin_and_tie_mask() -> None:

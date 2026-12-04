@@ -78,7 +78,7 @@ def node_dropout(
         selected = torch.randperm(candidates.numel(), device=data.x.device, generator=gen)[:missing_count]
         keep[candidates[selected]] = True
 
-    edge_index, edge_mask = subgraph(
+    edge_index, _, edge_mask = subgraph(
         keep,
         data.edge_index,
         relabel_nodes=True,

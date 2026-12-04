@@ -4,7 +4,26 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from src.evaluation.evaluate import _metric_summary, _read_test_targets
+from src.evaluation.evaluate import (
+    _metric_summary,
+    _read_test_targets,
+    _target_tie_details,
+)
+
+
+def test_target_ties_choose_lowest_index_and_mark_every_best_hypothesis() -> None:
+    targets = np.asarray(
+        [
+            [0.8, 0.8, 0.2, 0.1, 0.0],
+            [0.1, 0.2, 0.9, 0.3, 0.4],
+        ]
+    )
+
+    target_best, tied_best = _target_tie_details(targets)
+
+    assert target_best.tolist() == [0, 2]
+    assert tied_best[0].tolist() == [True, True, False, False, False]
+    assert tied_best[1].tolist() == [False, False, True, False, False]
 
 
 def test_metric_summary_uses_higher_is_better_for_consensus_scores() -> None:

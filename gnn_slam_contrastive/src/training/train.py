@@ -25,6 +25,7 @@ from src.data.augmentations import AugmentationConfig, GraphAugmenter
 from src.data.contrastive_collate import collate_contrastive
 from src.data.hypothesis_dataset import (
     ContrastiveHypothesisDataset,
+    SceneDataset,
     assert_no_scene_overlap,
     discover_scenes,
 )
@@ -462,6 +463,7 @@ def main() -> None:
         val_generator,
     ) = _build_data_loaders(config, seed, device)
 
+    val_scene_ds = SceneDataset(val_dataset.records)
     model = GraphContrastiveModel(config)
     loss_config = _mapping(config, "loss")
     criterion = InfoNCELoss(
@@ -498,6 +500,8 @@ def main() -> None:
         verbose=bool(logging_config.get("verbose", True)),
         train_generator=train_generator,
         val_generator=val_generator,
+        val_scene_dataset=val_scene_ds,
+        diag_every=int(training_config.get("diag_every", 5)),
     )
     trainer.checkpoint_config = config
 

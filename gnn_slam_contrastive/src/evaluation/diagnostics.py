@@ -14,7 +14,163 @@ import numpy as np
 import torch
 from torch import Tensor
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
+from src.data.contrastive_collate import collate_scenes
+from src.selection.consensus import pairwise_distances
 
+def _pair_dist(a: Tensor, b: Tensor, metric: str = "cosine") -> Tensor:
+    """Row-wise distance between matched embeddings a, b of shape [N, D] -> [N].
+
+    Must match the metric names used in src/selection/consensus.pairwise_distances,
+    so noise-floor and within-scene distances are directly comparable.
+    """
+    if metric == "cosine":
+        return 1.0 - F.cosine_similarity(a, b, dim=-1)
+    if metric == "euclidean":
+        return (a - b).norm(dim=-1)
+    if metric == "l2_normalized_euclidean":
+        return (F.normalize(a, dim=-1) - F.normalize(b, dim=-1)).norm(dim=-1)
+    raise ValueError(f"Unknown metric '{metric}'")
+
+def within_between_report(z, metric="cosine", n_between=50000, seed=0):
+    S, K, D = z.shape
+    d = pairwise_distances(z, metric)                          # [S,K,K]
+    within = d.sum() / (S * K * (K - 1))
+    g = torch.Generator().manual_seed(seed)
+    s1 = torch.randint(0, S, (n_between,), generator=g)
+    s2 = (s1 + torch.randint(1, S, (n_between,), generator=g)) % S   # guaranteed different scene
+    k1 = torch.randint(0, K, (n_between,), generator=g)
+    k2 = torch.randint(0, K, (n_between,), generator=g)
+    between = _pair_dist(z[s1, k1], z[s2, k2], metric).mean()
+    return {"within_scene_dist": within.item(), "between_scene_dist": between.item(),
+            "R_within_over_between": (within / between.clamp_min(1e-8)).item()}
+
+@torch.no_grad()
+def noise_floor_report(
+    model,
+    contrastive_val_loader: DataLoader,
+    device: torch.device | str,
+    metric: str = "cosine",
+    within_scene_dist: float | None = None,
+    max_batches: int | None = None,
+) -> dict[str, float]:
+    """Estimate the embedding distance caused by augmentation noise alone.
+
+    For every hypothesis graph, the loader yields two independently augmented
+    views of the SAME graph. The distance between their pooled embeddings z
+    (pre-projection, the representation used for consensus) is the "noise
+    floor": how far apart the encoder places two views that are, by
+    construction, the same hypothesis.
+
+    If hypotheses of one scene differ in z by no more than this, the encoder
+    cannot separate real hypothesis differences from augmentation noise, and
+    consensus selection will be arbitrary.
+
+    No ground truth is used. The loader must be built from
+    ContrastiveHypothesisDataset on the val (or test) split with a fixed
+    ``val_seed`` so the views, and therefore this number, are reproducible.
+
+    Args:
+        model: GraphContrastiveModel; forward(view1, view2) must return a dict
+            with keys "z1" and "z2" of shape [B, D_pool].
+        contrastive_val_loader: DataLoader using collate_contrastive, yielding
+            dicts with "view1" and "view2" PyG Batches.
+        device: Device to run on.
+        metric: "cosine", "euclidean" or "l2_normalized_euclidean". Use the same
+            metric as cfg["consensus"]["metric"].
+        within_scene_dist: Optional ``within_scene_dist`` from
+            within_between_report (same metric). If given, the ratio
+            within_scene_dist / view_noise_dist is also returned.
+        max_batches: Optional cap on batches, for quick checks.
+
+    Returns:
+        Dict with view_noise_dist (mean), view_noise_dist_std, view_noise_dist_median,
+        view_noise_dist_p90, n_views, and, if within_scene_dist was given,
+        within_over_noise_ratio.
+    """
+    was_training = model.training
+    model.eval()
+
+    dists: list[Tensor] = []
+    try:
+        for i, batch in enumerate(contrastive_val_loader):
+            if max_batches is not None and i >= max_batches:
+                break
+            view1 = batch["view1"].to(device)
+            view2 = batch["view2"].to(device)
+            out = model(view1, view2)
+            d = _pair_dist(out["z1"].float(), out["z2"].float(), metric)
+            dists.append(d.detach().cpu())
+    finally:
+        # Restore the caller's mode, so calling this from inside the trainer's
+        # validation block doesn't silently leave the model in eval mode.
+        model.train(was_training)
+
+    if not dists:
+        raise RuntimeError("noise_floor_report: loader produced no batches")
+
+    d_all = torch.cat(dists)
+    if not torch.isfinite(d_all).all():
+        raise RuntimeError("noise_floor_report: non-finite distances; check embeddings")
+
+    report: dict[str, float] = {
+        "view_noise_dist": d_all.mean().item(),
+        "view_noise_dist_std": d_all.std(unbiased=False).item(),
+        "view_noise_dist_median": d_all.median().item(),
+        "view_noise_dist_p90": torch.quantile(d_all, 0.9).item(),
+        "n_views": float(d_all.numel()),
+    }
+    if within_scene_dist is not None:
+        report["within_over_noise_ratio"] = within_scene_dist / max(
+            report["view_noise_dist"], 1e-8
+        )
+    return report
+
+@torch.no_grad()
+def collect_scene_embeddings(model, scene_dataset, device, batch_size=32):
+    """Return z [S,K,D_pool] and p [S,K,D_proj] for every scene, un-augmented."""
+    was_training = model.training
+    model.eval()
+
+    try:
+        loader = DataLoader(
+            scene_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=collate_scenes,
+        )
+
+        zs, ps = [], []
+
+        for batch in loader:
+            K = batch["num_hypotheses"]
+
+            hypotheses = batch["hypotheses"].to(device)
+
+            z = model.embed_scenes(hypotheses, K)
+            p = model.project(
+                z.reshape(-1, z.size(-1))
+            ).reshape(z.size(0), K, -1)
+
+            zs.append(z.cpu())
+            ps.append(p.cpu())
+
+        if not zs:
+            raise ValueError("scene_dataset is empty; cannot collect embeddings.")
+
+        return torch.cat(zs), torch.cat(ps)
+
+    finally:
+        model.train(was_training)
+
+def representation_report(z, p):
+    """collapse_stats on z and p separately, over ALL graphs (not averaged per batch)."""
+    out = {}
+    for name, t in (("z", z), ("p", p)):
+        for k, v in collapse_stats(t).items():      # your existing function flattens [S,K,D]
+            out[f"{name}_{k}"] = v
+    out["z_dim"] = z.size(-1); out["p_dim"] = p.size(-1)
+    return out
 
 def _embedding_matrix(z: Tensor, name: str = "z") -> Tensor:
     if not isinstance(z, Tensor):
@@ -61,6 +217,14 @@ def collapse_stats(z: Tensor) -> dict[str, float]:
         "effective_rank": effective_rank,
     }
 
+def within_scene_stats(z: Tensor) -> dict[str, float]:
+    """z: [B, K, D] pooled embeddings (pre-projection)."""
+    centered = z - z.mean(dim=1, keepdim=True)      # remove per-scene mean
+    stats = collapse_stats(centered)                # reuse existing function
+    scene_scale = z.mean(dim=1).std(dim=0, unbiased=False).mean()
+    within_scale = z.std(dim=1, unbiased=False).mean()
+    stats["within_over_between_std"] = float(within_scale / scene_scale.clamp_min(1e-8))
+    return stats
 
 def alignment_uniformity(
     p1: Tensor,
@@ -233,11 +397,16 @@ def _index_array(values: np.ndarray, name: str, K: int) -> np.ndarray:
 
 
 __all__ = [
+    "collect_scene_embeddings",
+    "representation_report",
     "collapse_stats",
+    "within_scene_stats",
+    "within_between_report",
     "alignment_uniformity",
     "scene_dispersion",
     "target_spread",
     "dispersion_vs_spread_corr",
     "medoid_vs_best_confusion",
     "failure_cases",
+    "noise_floor_report",
 ]

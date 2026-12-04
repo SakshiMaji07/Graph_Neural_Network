@@ -148,9 +148,9 @@ def test_assert_no_scene_overlap_uses_scene_ids(tmp_path: Path) -> None:
         assert_no_scene_overlap([train_record], [validation_record])
 
 
-def _write_scene_archives(split_dir: Path, scene_count: int) -> None:
+def _write_scene_archives(split_dir: Path, scene_count: int, prefix: str,) -> None:
     for scene_index in range(scene_count):
-        scene_dir = split_dir / f"scene-{scene_index:02d}"
+        scene_dir = split_dir / f"{prefix}-scene-{scene_index:02d}"
         scene_dir.mkdir(parents=True)
         for hypothesis_index in range(1, 6):
             node_features = np.asarray(
@@ -187,8 +187,8 @@ def test_training_step_and_datasets_never_open_gt_or_metadata(
     val_dir = tmp_path / "val"
     train_dir.mkdir()
     val_dir.mkdir()
-    _write_scene_archives(train_dir, scene_count=8)
-    _write_scene_archives(val_dir, scene_count=2)
+    _write_scene_archives(train_dir, scene_count=8, prefix='train')
+    _write_scene_archives(val_dir, scene_count=2, prefix='val')
 
     original_open = builtins.open
     original_np_load = np.load

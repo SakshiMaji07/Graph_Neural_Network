@@ -3,9 +3,9 @@ experiment:
   seed: 42
 
 data:
-  train_dir: data/train
-  val_dir: data/val
-  test_dir: data/test
+  train_dir: data/full_synthetic_benchmark/train
+  val_dir: data/full_synthetic_benchmark/val
+  test_dir: data/full_synthetic_benchmark/test
   num_hypotheses: 5
 
 augmentation:
@@ -49,10 +49,24 @@ consensus:
   aggregation: mean
 
 baselines:
-  random_runs: 100
-  pose_sigma_t: 1.0
-  pose_sigma_r: 1.0
+  random: {base_seed: 12345, n_runs: 1000}
+  feature_stats:
+    primary_mode: global          # declared in advance
+    scaler_path: checkpoints/feature_scaler.json
+    metric: euclidean
+    aggregation: mean
+  pose:
+    combine: normalized_quadrature   # or weighted_sum
+    sigma_t: <copy from generator>
+    sigma_r: <copy from generator>
+    alpha: 1.0
+    beta: 1.0
+    aggregation: mean
+evaluation:
+  top_k: [1, 2]
+  bootstrap: {n_boot: 10000, alpha: 0.05, seed: 0}
 
 paths:
   checkpoint_dir: checkpoints
   results_dir: results
+  feature_scaler: checkpoints/feature_scaler.json

@@ -100,7 +100,10 @@ def collate_scenes(items: list[dict[str, Any]]) -> dict[str, Any]:
 def reshape_to_scenes(z: Tensor, k: int) -> Tensor:
     """Reshape graph embeddings from ``[B*K, D]`` to ``[B, K, D]``."""
     if z.ndim != 2:
-        raise ValueError(f"z must have shape [B*K, D], got tensor with {z.ndim} dimensions.")
+        raise ValueError(
+            f"z must have 2 dimensions with shape [B*K, D], "
+            f"got tensor with {z.ndim} dimensions."
+        )
     if not isinstance(k, int) or k < 1:
         raise ValueError(f"k must be a positive integer, got {k!r}.")
     if z.size(0) == 0:

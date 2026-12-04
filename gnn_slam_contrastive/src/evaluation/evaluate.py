@@ -4,26 +4,25 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch_geometric.data import Batch
 
-from src.baselines.geometric_consensus import (
-    feature_stats_consensus,
-    load_hypothesis_poses,
-    pose_consensus,
-)
+from src.baselines.feature_stats_consensus import FeatureScaler, feature_stats_consensus
+from src.baselines.pose_consensus import load_hypothesis_poses, pose_consensus
 from src.baselines.random_selection import (
-    expected_random_top1,
-    random_scores,
+    empirical_random_runs,
+    expected_random_metrics,
     random_select,
 )
-from src.data.contrastive_collate import collate_scenes
 from src.data.hypothesis_dataset import SceneDataset, discover_scenes
 from src.data.preprocessing import similarity_targets_from_metadata
 from src.evaluation.diagnostics import (
@@ -34,15 +33,28 @@ from src.evaluation.diagnostics import (
 )
 from src.evaluation.metrics import (
     bootstrap_ci,
-    mean_rank_of_best_hypothesis,
+    per_scene_correct,
     per_position_selection_counts,
+    rank_of_best,
     spearman_rank_correlation,
+    top_k_accuracy,
 )
 from src.models.contrastive_gnn import GraphContrastiveModel
-from src.selection.consensus import ConsensusResult, consensus_select
+from src.selection.consensus import (
+    ConsensusResult,
+    consensus_select,
+    result_from_scores,
+)
 
 K_HYPOTHESES = 5
-METHODS = ("learned", "random", "feature_stats", "pose")
+METHODS = (
+    "gnn",
+    "random",
+    "feature_stats_global",
+    "feature_stats_scene",
+    "pose_consensus",
+)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def set_deterministic(seed: int = 0) -> None:
@@ -80,6 +92,12 @@ def _mapping(config: dict[str, Any], key: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Configuration section '{key}' must be a mapping.")
     return value
+
+
+def _resolve_path(path: str | Path) -> Path:
+    """Resolve paths relative to the project root unless already absolute."""
+    candidate = Path(path).expanduser()
+    return candidate.resolve() if candidate.is_absolute() else (PROJECT_ROOT / candidate).resolve()
 
 
 def load_model(
@@ -140,21 +158,6 @@ def _read_test_targets(
     return targets
 
 
-def _result_arrays(result: ConsensusResult) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Convert a one-scene consensus result to CPU NumPy arrays."""
-    if result.scores.shape != (1, K_HYPOTHESES):
-        raise ValueError(
-            "Expected one five-hypothesis consensus result, "
-            f"got scores with shape {tuple(result.scores.shape)}."
-        )
-    return (
-        result.scores[0].detach().cpu().numpy(),
-        result.selected[0].detach().cpu().numpy(),
-        result.margin[0].detach().cpu().numpy(),
-        result.tie_mask[0].detach().cpu().numpy(),
-    )
-
-
 def _per_scene_spearman(targets: np.ndarray, scores: np.ndarray) -> np.ndarray:
     """Compute one higher-is-better Spearman correlation per scene."""
     if targets.shape != scores.shape or targets.ndim != 2:
@@ -172,6 +175,186 @@ def _mean_defined(values: np.ndarray) -> float:
     """Average finite metric values, returning NaN if all are undefined."""
     finite_values = values[np.isfinite(values)]
     return float(finite_values.mean()) if finite_values.size else float("nan")
+
+
+@dataclass
+class SelectionLayerOutput:
+    """Selections and per-scene selection-stage timings in scene order."""
+
+    results: dict[str, ConsensusResult]
+    timing_ms: dict[str, dict[str, np.ndarray]]
+    embeddings: torch.Tensor | None
+
+
+def _stack_results(results: Sequence[ConsensusResult]) -> ConsensusResult:
+    """Combine one-scene results without changing their order."""
+    if not results:
+        raise ValueError("Cannot combine an empty selection result list.")
+    return ConsensusResult(
+        distances=torch.cat([result.distances for result in results], dim=0),
+        scores=torch.cat([result.scores for result in results], dim=0),
+        selected=torch.cat([result.selected for result in results], dim=0),
+        ranking=torch.cat([result.ranking for result in results], dim=0),
+        margin=torch.cat([result.margin for result in results], dim=0),
+        tie_mask=torch.cat([result.tie_mask for result in results], dim=0),
+    )
+
+
+def _synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def run_selection_layer(
+    scene_ids: Sequence[str],
+    hypotheses_by_scene: Sequence[Sequence[Any]],
+    methods: Sequence[str],
+    *,
+    model: GraphContrastiveModel | None,
+    device: torch.device,
+    seed: int,
+    feature_scaler: FeatureScaler | None,
+    pose_inputs: Sequence[torch.Tensor] | None,
+    consensus_metric: str,
+    aggregation: str,
+    pose_combine: str,
+    pose_sigma_t: float,
+    pose_sigma_r: float,
+    pose_alpha: float,
+    pose_beta: float,
+    feature_metric: str = "euclidean",
+    feature_aggregation: str = "mean",
+) -> SelectionLayerOutput:
+    """Select hypotheses without accessing targets or ground-truth values."""
+    scene_count = len(scene_ids)
+    if scene_count == 0 or len(hypotheses_by_scene) != scene_count:
+        raise ValueError("scene_ids and hypotheses_by_scene must be non-empty and aligned.")
+    method_names = list(methods)
+    if not method_names or len(set(method_names)) != len(method_names):
+        raise ValueError("methods must be a non-empty sequence without duplicates.")
+    unknown_methods = sorted(set(method_names) - set(METHODS))
+    if unknown_methods:
+        raise ValueError(f"Unknown evaluation method(s): {unknown_methods}.")
+    if "gnn" in method_names and model is None:
+        raise ValueError("The gnn method requires a loaded model.")
+    if "feature_stats_global" in method_names and feature_scaler is None:
+        raise ValueError("feature_stats_global requires a train-fitted feature scaler.")
+    if "pose_consensus" in method_names and (
+        pose_inputs is None or len(pose_inputs) != scene_count
+    ):
+        raise ValueError("pose_consensus requires one preloaded pose tensor per scene.")
+    for scene_id, hypotheses in zip(scene_ids, hypotheses_by_scene):
+        if len(hypotheses) != K_HYPOTHESES:
+            raise ValueError(
+                f"Scene {scene_id!r} must contain {K_HYPOTHESES} hypotheses."
+            )
+
+    results: dict[str, ConsensusResult] = {}
+    timings: dict[str, dict[str, np.ndarray]] = {}
+    all_embeddings: list[torch.Tensor] = []
+
+    for method in method_names:
+        scene_results: list[ConsensusResult] = []
+        if method == "gnn":
+            assert model is not None
+            embedding_times = np.empty(scene_count, dtype=np.float64)
+            consensus_times = np.empty(scene_count, dtype=np.float64)
+            model.eval()
+            with torch.no_grad():
+                for scene_index, hypotheses in enumerate(hypotheses_by_scene):
+                    graph_batch = Batch.from_data_list(list(hypotheses))
+                    _synchronize(device)
+                    start = time.perf_counter()
+                    graph_batch = graph_batch.to(device)
+                    embedding = model.embed(graph_batch)
+                    _synchronize(device)
+                    embedding_times[scene_index] = (
+                        time.perf_counter() - start
+                    ) * 1000.0
+                    all_embeddings.append(embedding.detach().cpu().unsqueeze(0))
+
+                    start = time.perf_counter()
+                    result = consensus_select(
+                        embedding.unsqueeze(0),
+                        metric=consensus_metric,  # type: ignore[arg-type]
+                        aggregation=aggregation,  # type: ignore[arg-type]
+                    )
+                    _synchronize(device)
+                    consensus_times[scene_index] = (
+                        time.perf_counter() - start
+                    ) * 1000.0
+                    scene_results.append(result)
+            total_times = embedding_times + consensus_times
+            timings[method] = {
+                "ms_per_scene": total_times,
+                "embedding_ms_per_scene": embedding_times,
+                "consensus_ms_per_scene": consensus_times,
+            }
+        elif method == "random":
+            start = time.perf_counter()
+            random_result = random_select(
+                scene_count,
+                K_HYPOTHESES,
+                base_seed=seed,
+                run_idx=0,
+            )
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            random_times = np.full(scene_count, elapsed_ms / scene_count)
+            for scene_index in range(scene_count):
+                scene_results.append(
+                    ConsensusResult(
+                        distances=random_result.distances[scene_index : scene_index + 1],
+                        scores=random_result.scores[scene_index : scene_index + 1],
+                        selected=random_result.selected[scene_index : scene_index + 1],
+                        ranking=random_result.ranking[scene_index : scene_index + 1],
+                        margin=random_result.margin[scene_index : scene_index + 1],
+                        tie_mask=random_result.tie_mask[scene_index : scene_index + 1],
+                    )
+                )
+            timings[method] = {"ms_per_scene": random_times}
+        elif method in {"feature_stats_global", "feature_stats_scene"}:
+            mode = "global" if method == "feature_stats_global" else "per_scene"
+            feature_times = np.empty(scene_count, dtype=np.float64)
+            for scene_index, hypotheses in enumerate(hypotheses_by_scene):
+                start = time.perf_counter()
+                result = feature_stats_consensus(
+                    hypotheses,
+                    scaler=feature_scaler,
+                    mode=mode,  # type: ignore[arg-type]
+                    metric=feature_metric,  # type: ignore[arg-type]
+                    aggregation=feature_aggregation,  # type: ignore[arg-type]
+                )
+                feature_times[scene_index] = (time.perf_counter() - start) * 1000.0
+                scene_results.append(result)
+            timings[method] = {"ms_per_scene": feature_times}
+        else:
+            assert pose_inputs is not None
+            pose_times = np.empty(scene_count, dtype=np.float64)
+            for scene_index, poses in enumerate(pose_inputs):
+                start = time.perf_counter()
+                result = pose_consensus(
+                    poses.unsqueeze(0),
+                    combine=pose_combine,
+                    sigma_t=pose_sigma_t,
+                    sigma_r=pose_sigma_r,
+                    alpha=pose_alpha,
+                    beta=pose_beta,
+                    aggregation=aggregation,  # type: ignore[arg-type]
+                )
+                pose_times[scene_index] = (time.perf_counter() - start) * 1000.0
+                scene_results.append(result)
+            timings[method] = {"ms_per_scene": pose_times}
+        results[method] = _stack_results(scene_results)
+
+    for method, result in results.items():
+        expected_shape = (scene_count, K_HYPOTHESES)
+        if tuple(result.scores.shape) != expected_shape:
+            raise RuntimeError(
+                f"Method {method!r} returned scores with shape "
+                f"{tuple(result.scores.shape)}, expected {expected_shape}."
+            )
+    embeddings = torch.cat(all_embeddings, dim=0) if all_embeddings else None
+    return SelectionLayerOutput(results, timings, embeddings)
 
 
 def _bootstrap_scene_means(
@@ -212,9 +395,9 @@ def _metric_summary(
     """Compute scene-level selection, rank, tie, and position metrics."""
     target_best = np.argmax(targets, axis=1)
     if selection_runs is None:
-        per_scene_correct = (selected == target_best).astype(np.float64)
+        correct_fraction = per_scene_correct(selected, target_best).astype(np.float64)
         accuracy, ci_low, ci_high = _bootstrap_scene_means(
-            per_scene_correct,
+            correct_fraction,
             n_boot=n_boot,
             alpha=alpha,
             seed=seed,
@@ -223,15 +406,15 @@ def _metric_summary(
         if selection_runs.ndim != 2 or selection_runs.shape[1] != targets.shape[0]:
             raise ValueError("selection_runs must have shape [runs, scenes].")
         run_correct = selection_runs == target_best[None, :]
-        per_scene_correct = run_correct.mean(axis=0)
+        correct_fraction = run_correct.mean(axis=0)
         accuracy, ci_low, ci_high = _bootstrap_scene_means(
-            per_scene_correct,
+            correct_fraction,
             n_boot=n_boot,
             alpha=alpha,
             seed=seed,
         )
 
-    rank = mean_rank_of_best_hypothesis(targets, higher_is_better_scores)
+    ranks = rank_of_best(higher_is_better_scores, target_best)
     spearman = _mean_defined(
         _per_scene_spearman(targets, higher_is_better_scores)
     )
@@ -244,59 +427,339 @@ def _metric_summary(
         )
     return {
         "top1_accuracy": accuracy,
-        "top1_bootstrap_ci": [ci_low, ci_high],
-        "mean_rank_of_target_best": rank,
+        "top1_ci": [ci_low, ci_high],
+        "top2_accuracy": top_k_accuracy(higher_is_better_scores, target_best, 2),
+        "mean_rank_of_target_best": float(ranks.mean()),
         "mean_per_scene_spearman": spearman,
         "tie_rate": float(np.asarray(tie_mask, dtype=np.float64).mean()),
         "per_position_selection_counts": counts.tolist(),
-        "per_scene_correct": per_scene_correct,
+        "per_scene_correct": correct_fraction,
     }
+
+
+def _target_tie_details(targets: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return lowest-index best targets and a mask of every tied maximum."""
+    if targets.ndim != 2 or targets.shape[1] != K_HYPOTHESES:
+        raise ValueError(f"targets must have shape [scenes, {K_HYPOTHESES}].")
+    target_best = np.argmax(targets, axis=1)
+    maxima = targets.max(axis=1, keepdims=True)
+    tied_best = np.isclose(targets, maxima, rtol=1e-9, atol=1e-12)
+    return target_best, tied_best
+
+
+def _scaler_sha256(path: str | Path | None) -> str | None:
+    """Hash the exact scaler file used for global feature standardization."""
+    if path is None:
+        return None
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def evaluate_selection_layer(
+    scene_ids: Sequence[str],
+    scene_dirs: Sequence[Path],
+    selection: SelectionLayerOutput,
+    output_dir: str | Path,
+    *,
+    sigma_translation: float,
+    sigma_rotation: float,
+    seed: int,
+    random_runs: int,
+    n_boot: int,
+    alpha: float,
+    methods: Sequence[str],
+    config_snapshot: dict[str, Any] | None,
+    feature_scaler: FeatureScaler | None,
+    scaler_path: str | Path | None,
+) -> dict[str, Any]:
+    """Evaluate precomputed selections against test-only targets and write outputs."""
+    if len(scene_ids) == 0 or len(scene_ids) != len(scene_dirs):
+        raise ValueError("scene_ids and scene_dirs must be non-empty and aligned.")
+    if random_runs <= 0 or n_boot <= 0 or not 0.0 < alpha < 1.0:
+        raise ValueError("random_runs and n_boot must be positive; alpha must be in (0, 1).")
+    if set(selection.results) != set(methods):
+        raise ValueError("Selection results do not match the requested methods.")
+
+    targets = np.stack(
+        [
+            _read_test_targets(
+                scene_dir,
+                sigma_translation=sigma_translation,
+                sigma_rotation=sigma_rotation,
+            )
+            for scene_dir in scene_dirs
+        ]
+    )
+    target_best, tied_best_mask = _target_tie_details(targets)
+    target_tie_count = tied_best_mask.sum(axis=1)
+
+    results = dict(selection.results)
+    random_run_selections: np.ndarray | None = None
+    random_run_scores: list[np.ndarray] = []
+    if "random" in results:
+        random_run_selections = np.empty((random_runs, len(scene_ids)), dtype=np.int64)
+        for run_index in range(random_runs):
+            random_result = random_select(
+                len(scene_ids),
+                K_HYPOTHESES,
+                base_seed=seed,
+                run_idx=run_index,
+            )
+            random_run_selections[run_index] = random_result.selected.cpu().numpy()
+            random_run_scores.append(random_result.scores.cpu().numpy())
+
+    oracle = result_from_scores(torch.as_tensor(-targets, dtype=torch.float32))
+    results["oracle"] = oracle
+    anti_source = "gnn" if "gnn" in methods else methods[0]
+    anti_selector = result_from_scores(-selection.results[anti_source].scores.detach().cpu())
+    results["anti_selector"] = anti_selector
+
+    timings = {
+        method: {
+            key: np.asarray(values, dtype=np.float64)
+            for key, values in method_timings.items()
+        }
+        for method, method_timings in selection.timing_ms.items()
+    }
+    timings["oracle"] = {"ms_per_scene": np.zeros(len(scene_ids), dtype=np.float64)}
+    timings["anti_selector"] = {
+        "ms_per_scene": np.zeros(len(scene_ids), dtype=np.float64)
+    }
+
+    summaries: dict[str, Any] = {}
+    details: dict[str, dict[str, np.ndarray]] = {}
+    for method, result in results.items():
+        selected = result.selected.detach().cpu().numpy().astype(np.int64)
+        lower_is_better = result.scores.detach().cpu().numpy()
+        higher_is_better = -lower_is_better
+        exact_correct = per_scene_correct(selected, target_best)
+        correct_any_tied = tied_best_mask[
+            np.arange(len(scene_ids)), selected
+        ]
+        ranks = rank_of_best(higher_is_better, target_best)
+        summary = _metric_summary(
+            targets,
+            selected,
+            higher_is_better,
+            result.tie_mask.detach().cpu().numpy(),
+            n_boot=n_boot,
+            alpha=alpha,
+            seed=seed,
+            selection_runs=(
+                random_run_selections if method == "random" else None
+            ),
+        )
+        any_tied_fraction = correct_any_tied.astype(np.float64)
+        if method == "random" and random_run_selections is not None:
+            any_tied_fraction = tied_best_mask[
+                np.arange(len(scene_ids))[None, :],
+                random_run_selections,
+            ].mean(axis=0)
+        any_tied_mean, any_tied_low, any_tied_high = _bootstrap_scene_means(
+            any_tied_fraction,
+            n_boot=n_boot,
+            alpha=alpha,
+            seed=seed + 1,
+        )
+        summary["top1_any_tied_accuracy"] = any_tied_mean
+        summary["top1_any_tied_ci"] = [any_tied_low, any_tied_high]
+        summary["target_best_tie_scene_count"] = int(
+            np.count_nonzero(target_tie_count > 1)
+        )
+        summary["mean_ms_per_scene"] = float(
+            timings[method]["ms_per_scene"].mean()
+        )
+
+        if method == "random":
+            run_rank_values: list[np.ndarray] = []
+            run_top2: list[float] = []
+            run_spearman: list[float] = []
+            for scores in random_run_scores:
+                higher_scores = -scores
+                run_rank_values.append(rank_of_best(higher_scores, target_best))
+                run_top2.append(top_k_accuracy(higher_scores, target_best, 2))
+                run_spearman.extend(
+                    _per_scene_spearman(targets, higher_scores).tolist()
+                )
+            summary["top1_accuracy"] = float(
+                (random_run_selections == target_best[None, :]).mean()
+            )
+            summary["top2_accuracy"] = float(np.mean(run_top2))
+            summary["mean_rank_of_target_best"] = float(
+                np.concatenate(run_rank_values).mean()
+            )
+            summary["mean_per_scene_spearman"] = _mean_defined(
+                np.asarray(run_spearman, dtype=np.float64)
+            )
+            summary["analytic_random_metrics"] = expected_random_metrics(K_HYPOTHESES)
+            summary["empirical_random_runs"] = empirical_random_runs(
+                len(scene_ids),
+                K_HYPOTHESES,
+                base_seed=seed,
+                n_runs=random_runs,
+                target_best=target_best,
+            )
+        summaries[method] = summary
+        details[method] = {
+            "correct": exact_correct,
+            "correct_any_tied": correct_any_tied,
+            "rank_of_best": ranks,
+        }
+
+    output_directory = Path(output_dir)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    _write_per_scene_csv(
+        output_directory / "per_scene_results.csv",
+        scene_ids,
+        targets,
+        target_best,
+        target_tie_count,
+        results,
+        details,
+        timings,
+    )
+
+    diagnostics: dict[str, Any] = {}
+    if selection.embeddings is not None:
+        embeddings = selection.embeddings
+        diagnostics["collapse_stats"] = collapse_stats(embeddings)
+        diagnostics["dispersion_vs_spread_corr"] = dispersion_vs_spread_corr(
+            embeddings,
+            torch.as_tensor(targets, dtype=torch.float32),
+        )
+        diagnostics["confusion_matrices"] = {
+            method: medoid_vs_best_confusion(
+                result.selected.cpu().numpy(),
+                target_best,
+                K_HYPOTHESES,
+            ).tolist()
+            for method, result in selection.results.items()
+        }
+        diagnostics["high_margin_failures"] = {
+            method: failure_cases(
+                scene_ids,
+                result.selected.cpu().numpy(),
+                target_best,
+                result.margin.cpu().numpy(),
+            )
+            for method, result in selection.results.items()
+        }
+
+    feature_names = feature_scaler.feature_names if feature_scaler is not None else []
+    metrics_payload = {
+        "num_scenes": len(scene_ids),
+        "num_hypotheses": K_HYPOTHESES,
+        "methods": list(methods),
+        "anti_selector_source": anti_source,
+        "target_ties": {
+            "scenes_with_ties": int(np.count_nonzero(target_tie_count > 1)),
+            "additional_best_hypotheses": int(np.maximum(target_tie_count - 1, 0).sum()),
+        },
+        "seed": seed,
+        "random_runs": random_runs,
+        "bootstrap": {"n_boot": n_boot, "alpha": alpha, "seed": seed},
+        "scaler_sha256": _scaler_sha256(scaler_path),
+        "feature_names": feature_names,
+        "config": config_snapshot or {},
+        "metrics": summaries,
+        "diagnostics": diagnostics,
+        "timing_ms_per_scene": timings,
+    }
+    with (output_directory / "metrics.json").open("w", encoding="utf-8") as handle:
+        json.dump(_json_safe(metrics_payload), handle, indent=2, allow_nan=False)
+
+    status_method = "gnn" if "gnn" in methods else methods[0]
+    selected_for_print = results[status_method].selected.cpu().numpy()
+    for scene_index, scene_id in enumerate(scene_ids):
+        status = "CORRECT" if selected_for_print[scene_index] == target_best[scene_index] else "WRONG"
+        print(
+            f"{status} | scene_id={scene_id} | "
+            f"selected=h{selected_for_print[scene_index] + 1} | "
+            f"target_best=h{target_best[scene_index] + 1}"
+        )
+    _print_summary(summaries, [*methods, "oracle", "anti_selector"])
+    print(f"Per-scene results: {output_directory / 'per_scene_results.csv'}")
+    print(f"Metrics: {output_directory / 'metrics.json'}")
+    return _json_safe(metrics_payload)
 
 
 def _write_per_scene_csv(
     output_path: Path,
-    scene_ids: list[str],
+    scene_ids: Sequence[str],
     targets: np.ndarray,
     target_best: np.ndarray,
-    method_scores: dict[str, np.ndarray],
-    selections: dict[str, np.ndarray],
-    margins: dict[str, np.ndarray],
-    tie_masks: dict[str, np.ndarray],
+    target_tie_count: np.ndarray,
+    results: dict[str, ConsensusResult],
+    details: dict[str, dict[str, np.ndarray]],
+    timing_ms: dict[str, dict[str, np.ndarray]],
 ) -> None:
-    """Write targets, learned consensus values, and all baseline selections."""
+    """Write target values and selection outputs for every method."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = ["scene_id"]
     fieldnames.extend(f"target_h{index}" for index in range(1, K_HYPOTHESES + 1))
-    fieldnames.extend(
-        f"consensus_score_h{index}" for index in range(1, K_HYPOTHESES + 1)
-    )
-    fieldnames.extend(
-        ["selected", "target_best", "correct", "margin", "tie"]
-    )
-    fieldnames.extend(f"selected_{name}" for name in METHODS[1:])
+    fieldnames.extend(("target_best", "target_tie_count"))
+    for method in results:
+        fieldnames.append(f"selected_{method}")
+        fieldnames.extend(
+            f"score_{method}_{index}" for index in range(1, K_HYPOTHESES + 1)
+        )
+        fieldnames.extend(
+            (
+                f"correct_{method}",
+                f"correct_any_tied_{method}",
+                f"rank_of_best_{method}",
+                f"ms_per_scene_{method}",
+            )
+        )
+        if method == "gnn":
+            fieldnames.extend(
+                ("embedding_ms_per_scene_gnn", "consensus_ms_per_scene_gnn")
+            )
 
     with output_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
         for scene_index, scene_id in enumerate(scene_ids):
-            learned_selected = int(selections["learned"][scene_index])
             row: dict[str, Any] = {
                 "scene_id": scene_id,
-                "selected": learned_selected,
                 "target_best": int(target_best[scene_index]),
-                "correct": int(learned_selected == target_best[scene_index]),
-                "margin": float(margins["learned"][scene_index]),
-                "tie": int(tie_masks["learned"][scene_index]),
+                "target_tie_count": int(target_tie_count[scene_index]),
             }
             for hypothesis_index in range(K_HYPOTHESES):
                 row[f"target_h{hypothesis_index + 1}"] = float(
                     targets[scene_index, hypothesis_index]
                 )
-                row[f"consensus_score_h{hypothesis_index + 1}"] = float(
-                    method_scores["learned"][scene_index, hypothesis_index]
+            for method, result in results.items():
+                scores = result.scores[scene_index].detach().cpu().numpy()
+                row[f"selected_{method}"] = int(
+                    result.selected[scene_index].detach().cpu().item()
                 )
-            for method in METHODS[1:]:
-                row[f"selected_{method}"] = int(selections[method][scene_index])
+                for hypothesis_index in range(K_HYPOTHESES):
+                    row[f"score_{method}_{hypothesis_index + 1}"] = float(
+                        scores[hypothesis_index]
+                    )
+                row[f"correct_{method}"] = int(
+                    details[method]["correct"][scene_index]
+                )
+                row[f"correct_any_tied_{method}"] = int(
+                    details[method]["correct_any_tied"][scene_index]
+                )
+                row[f"rank_of_best_{method}"] = float(
+                    details[method]["rank_of_best"][scene_index]
+                )
+                row[f"ms_per_scene_{method}"] = float(
+                    timing_ms[method]["ms_per_scene"][scene_index]
+                )
+                if method == "gnn":
+                    row["embedding_ms_per_scene_gnn"] = float(
+                        timing_ms[method]["embedding_ms_per_scene"][scene_index]
+                    )
+                    row["consensus_ms_per_scene_gnn"] = float(
+                        timing_ms[method]["consensus_ms_per_scene"][scene_index]
+                    )
             writer.writerow(row)
 
 
@@ -319,343 +782,158 @@ def _json_safe(value: Any) -> Any:
 
 
 def evaluate_dataset(
-    model: GraphContrastiveModel,
+    model: GraphContrastiveModel | None,
     data_dir: str | Path,
     output_dir: str | Path,
     device: torch.device,
     *,
+    methods: Sequence[str] = METHODS,
     seed: int = 0,
-    batch_size: int = 16,
-    num_workers: int = 0,
-    random_runs: int = 1000,
+    random_runs: int = 100,
     n_boot: int = 2000,
     alpha: float = 0.05,
     consensus_metric: str = "cosine",
     aggregation: str = "mean",
+    feature_metric: str = "euclidean",
+    feature_aggregation: str = "mean",
     sigma_translation: float = 1.0,
     sigma_rotation: float = 1.0,
+    pose_combine: str = "normalized_quadrature",
     pose_sigma_t: float | None = None,
     pose_sigma_r: float | None = None,
+    pose_alpha: float = 1.0,
+    pose_beta: float = 1.0,
+    feature_scaler: FeatureScaler | None = None,
+    scaler_path: str | Path | None = None,
+    config_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate learned and non-learned consensus methods on test scenes.
+    """Run hypothesis-only selection first, then evaluate its results against GT."""
+    if random_runs <= 0 or n_boot <= 0 or not 0.0 < alpha < 1.0:
+        raise ValueError("random_runs and n_boot must be positive; alpha must be in (0, 1).")
+    method_names = list(methods)
+    if not method_names or len(set(method_names)) != len(method_names):
+        raise ValueError("methods must be a non-empty sequence without duplicates.")
+    unknown_methods = sorted(set(method_names) - set(METHODS))
+    if unknown_methods:
+        raise ValueError(f"Unknown evaluation method(s): {unknown_methods}.")
+    if "gnn" in method_names and model is None:
+        raise ValueError("The gnn method requires a model.")
+    if pose_sigma_t is None:
+        pose_sigma_t = sigma_translation
+    if pose_sigma_r is None:
+        pose_sigma_r = sigma_rotation
 
-    Ground-truth-derived values are read here only to compute test targets and
-    evaluation diagnostics. Model inputs and all non-learned predictions use
-    only hypothesis graphs; the pose baseline reads only hypothesis pose fields.
-    """
-    if batch_size <= 0 or num_workers < 0 or random_runs <= 0:
-        raise ValueError("batch_size and random_runs must be positive; num_workers non-negative.")
-    if n_boot <= 0 or not 0.0 < alpha < 1.0:
-        raise ValueError("n_boot must be positive and alpha must be in (0, 1).")
     set_deterministic(seed)
-    model.eval()
-
     records = discover_scenes(Path(data_dir))
     if not records:
         raise ValueError(f"No test scenes found under {data_dir}.")
+    scene_ids = [record.scene_id for record in records]
+    scene_dirs = [record.scene_dir for record in records]
+
+    # Finish graph loading and hypothesis-pose parsing before measuring selection.
     dataset = SceneDataset(records)
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        collate_fn=collate_scenes,
+    hypotheses_by_scene = [
+        dataset[index]["hypotheses"] for index in range(len(dataset))
+    ]
+    pose_inputs = (
+        [load_hypothesis_poses(scene_dir) for scene_dir in scene_dirs]
+        if "pose_consensus" in method_names
+        else None
     )
-
-    scene_ids: list[str] = []
-    scene_dirs = {record.scene_id: record.scene_dir for record in records}
-    learned_score_rows: list[np.ndarray] = []
-    learned_selection_rows: list[int] = []
-    learned_margins: list[float] = []
-    learned_ties: list[bool] = []
-    feature_score_rows: list[np.ndarray] = []
-    feature_selection_rows: list[int] = []
-    feature_margins: list[float] = []
-    feature_ties: list[bool] = []
-    pose_score_rows: list[np.ndarray] = []
-    pose_selection_rows: list[int] = []
-    pose_margins: list[float] = []
-    pose_ties: list[bool] = []
-    target_rows: list[np.ndarray] = []
-    embedding_batches: list[torch.Tensor] = []
-
-    actual_pose_sigma_t = sigma_translation if pose_sigma_t is None else pose_sigma_t
-    actual_pose_sigma_r = sigma_rotation if pose_sigma_r is None else pose_sigma_r
-
-    with torch.no_grad():
-        for batch in loader:
-            hypotheses_batch = batch["hypotheses"].to(device)
-            hypothesis_count = int(batch["num_hypotheses"])
-            if hypothesis_count != K_HYPOTHESES:
-                raise ValueError(
-                    f"Expected {K_HYPOTHESES} hypotheses per scene, got {hypothesis_count}."
-                )
-            embeddings = model.embed_scenes(hypotheses_batch, hypothesis_count)
-            learned_result = consensus_select(
-                embeddings,
-                metric=consensus_metric,  # type: ignore[arg-type]
-                aggregation=aggregation,  # type: ignore[arg-type]
-            )
-            graphs = hypotheses_batch.to_data_list()
-            scene_batch_ids = batch["scene_ids"]
-            if len(graphs) != len(scene_batch_ids) * K_HYPOTHESES:
-                raise RuntimeError("Collated graph count does not match scene-major batches.")
-
-            embedding_batches.append(embeddings.detach().cpu())
-            for local_index, scene_id in enumerate(scene_batch_ids):
-                start = local_index * K_HYPOTHESES
-                hypotheses = graphs[start : start + K_HYPOTHESES]
-                scene_dir = scene_dirs[scene_id]
-                scene_ids.append(scene_id)
-
-                learned_scene = ConsensusResult(
-                    distances=learned_result.distances[local_index : local_index + 1],
-                    scores=learned_result.scores[local_index : local_index + 1],
-                    selected=learned_result.selected[local_index : local_index + 1],
-                    ranking=learned_result.ranking[local_index : local_index + 1],
-                    margin=learned_result.margin[local_index : local_index + 1],
-                    tie_mask=learned_result.tie_mask[local_index : local_index + 1],
-                )
-                scores, selected, margin, tied = _result_arrays(learned_scene)
-                learned_score_rows.append(scores)
-                learned_selection_rows.append(int(selected))
-                learned_margins.append(float(margin))
-                learned_ties.append(bool(tied))
-
-                feature_result = feature_stats_consensus(hypotheses)
-                scores, selected, margin, tied = _result_arrays(feature_result)
-                feature_score_rows.append(scores)
-                feature_selection_rows.append(int(selected))
-                feature_margins.append(float(margin))
-                feature_ties.append(bool(tied))
-
-                poses = load_hypothesis_poses(scene_dir)
-                pose_result = pose_consensus(
-                    poses,
-                    sigma_t=actual_pose_sigma_t,
-                    sigma_r=actual_pose_sigma_r,
-                )
-                scores, selected, margin, tied = _result_arrays(pose_result)
-                pose_score_rows.append(scores)
-                pose_selection_rows.append(int(selected))
-                pose_margins.append(float(margin))
-                pose_ties.append(bool(tied))
-
-                target_rows.append(
-                    _read_test_targets(
-                        scene_dir,
-                        sigma_translation=sigma_translation,
-                        sigma_rotation=sigma_rotation,
-                    )
-                )
-
-    targets = np.stack(target_rows)
-    target_best = np.argmax(targets, axis=1)
-    learned_scores = np.stack(learned_score_rows)
-    feature_scores = np.stack(feature_score_rows)
-    pose_scores = np.stack(pose_score_rows)
-    learned_selected = np.asarray(learned_selection_rows, dtype=np.int64)
-    feature_selected = np.asarray(feature_selection_rows, dtype=np.int64)
-    pose_selected = np.asarray(pose_selection_rows, dtype=np.int64)
-    learned_margin_array = np.asarray(learned_margins, dtype=np.float64)
-    feature_margin_array = np.asarray(feature_margins, dtype=np.float64)
-    pose_margin_array = np.asarray(pose_margins, dtype=np.float64)
-    learned_tie_array = np.asarray(learned_ties, dtype=bool)
-    feature_tie_array = np.asarray(feature_ties, dtype=bool)
-    pose_tie_array = np.asarray(pose_ties, dtype=bool)
-
-    random_selected_runs = np.empty((random_runs, len(scene_ids)), dtype=np.int64)
-    random_score_runs = np.empty(
-        (random_runs, len(scene_ids), K_HYPOTHESES),
-        dtype=np.float64,
-    )
-    for run_index in range(random_runs):
-        generator = torch.Generator(device="cpu").manual_seed(seed + run_index)
-        random_selected_runs[run_index] = random_select(
-            len(scene_ids),
-            K_HYPOTHESES,
-            generator,
-        ).numpy()
-        random_score_runs[run_index] = random_scores(
-            len(scene_ids),
-            K_HYPOTHESES,
-            generator,
-        ).numpy()
-    random_scores_mean = random_score_runs.mean(axis=0)
-    random_selected = random_selected_runs[0]
-    random_margins = np.sort(random_score_runs[0], axis=1)[:, -1] - np.sort(
-        random_score_runs[0], axis=1
-    )[:, -2]
-    random_ties = np.zeros(len(scene_ids), dtype=bool)
-
-    targets_by_method = {
-        "learned": learned_scores,
-        "random": random_scores_mean,
-        "feature_stats": feature_scores,
-        "pose": pose_scores,
-    }
-    selections_by_method = {
-        "learned": learned_selected,
-        "random": random_selected,
-        "feature_stats": feature_selected,
-        "pose": pose_selected,
-    }
-    margins_by_method = {
-        "learned": learned_margin_array,
-        "random": random_margins,
-        "feature_stats": feature_margin_array,
-        "pose": pose_margin_array,
-    }
-    ties_by_method = {
-        "learned": learned_tie_array,
-        "random": random_ties,
-        "feature_stats": feature_tie_array,
-        "pose": pose_tie_array,
-    }
-
-    summaries: dict[str, Any] = {}
-    for method in METHODS:
-        if method == "random":
-            # Ranking metrics average independent random rankings over all runs.
-            rank_values = [
-                mean_rank_of_best_hypothesis(targets, scores)
-                for scores in random_score_runs
-            ]
-            spearman_values = [
-                _mean_defined(_per_scene_spearman(targets, scores))
-                for scores in random_score_runs
-            ]
-            summary = _metric_summary(
-                targets,
-                random_selected,
-                random_scores_mean,
-                random_ties,
-                n_boot,
-                alpha,
-                seed,
-                selection_runs=random_selected_runs,
-            )
-            summary["mean_rank_of_target_best"] = float(np.mean(rank_values))
-            summary["mean_per_scene_spearman"] = _mean_defined(
-                np.asarray(spearman_values, dtype=np.float64)
-            )
-            summary["analytic_top1_accuracy"] = expected_random_top1(K_HYPOTHESES)
-            summary["empirical_runs"] = random_runs
-        else:
-            # Consensus distances are lower-is-better, so metrics receive their negation.
-            higher_is_better = -targets_by_method[method]
-            summary = _metric_summary(
-                targets,
-                selections_by_method[method],
-                higher_is_better,
-                ties_by_method[method],
-                n_boot,
-                alpha,
-                seed,
-            )
-        summary.pop("per_scene_correct")
-        summaries[method] = summary
-
-    embedding_tensor = torch.cat(embedding_batches, dim=0)
-    target_tensor = torch.as_tensor(targets, dtype=torch.float32)
-    diagnostics = {
-        "collapse_stats": collapse_stats(embedding_tensor),
-        "dispersion_vs_spread_corr": dispersion_vs_spread_corr(
-            embedding_tensor,
-            target_tensor,
-        ),
-        "confusion_matrices": {
-            method: medoid_vs_best_confusion(
-                selections_by_method[method],
-                target_best,
-                K_HYPOTHESES,
-            )
-            for method in METHODS
-        },
-        "high_margin_failures": {
-            method: failure_cases(
-                scene_ids,
-                selections_by_method[method],
-                target_best,
-                margins_by_method[method],
-            )
-            for method in METHODS
-        },
-    }
-
-    output_directory = Path(output_dir)
-    output_directory.mkdir(parents=True, exist_ok=True)
-    _write_per_scene_csv(
-        output_directory / "per_scene_results.csv",
+    selection = run_selection_layer(
         scene_ids,
-        targets,
-        target_best,
-        targets_by_method,
-        selections_by_method,
-        margins_by_method,
-        ties_by_method,
+        hypotheses_by_scene,
+        method_names,
+        model=model,
+        device=device,
+        seed=seed,
+        feature_scaler=feature_scaler,
+        pose_inputs=pose_inputs,
+        consensus_metric=consensus_metric,
+        aggregation=aggregation,
+        pose_combine=pose_combine,
+        pose_sigma_t=pose_sigma_t,
+        pose_sigma_r=pose_sigma_r,
+        pose_alpha=pose_alpha,
+        pose_beta=pose_beta,
+        feature_metric=feature_metric,
+        feature_aggregation=feature_aggregation,
     )
-    metrics_payload = {
-        "num_scenes": len(scene_ids),
-        "num_hypotheses": K_HYPOTHESES,
-        "consensus_metric": consensus_metric,
-        "aggregation": aggregation,
-        "metrics": summaries,
-        "diagnostics": diagnostics,
-    }
-    with (output_directory / "metrics.json").open("w", encoding="utf-8") as handle:
-        json.dump(_json_safe(metrics_payload), handle, indent=2, allow_nan=False)
-
-    for index, scene_id in enumerate(scene_ids):
-        status = "CORRECT" if learned_selected[index] == target_best[index] else "WRONG"
-        print(
-            f"{status} | scene_id={scene_id} | "
-            f"selected=h{learned_selected[index] + 1} | "
-            f"target_best=h{target_best[index] + 1}"
-        )
-    _print_summary(summaries)
-    print(f"Per-scene results: {output_directory / 'per_scene_results.csv'}")
-    print(f"Metrics and diagnostics: {output_directory / 'metrics.json'}")
-    return _json_safe(metrics_payload)
+    return evaluate_selection_layer(
+        scene_ids,
+        scene_dirs,
+        selection,
+        output_dir,
+        sigma_translation=sigma_translation,
+        sigma_rotation=sigma_rotation,
+        seed=seed,
+        random_runs=random_runs,
+        n_boot=n_boot,
+        alpha=alpha,
+        methods=method_names,
+        config_snapshot=config_snapshot,
+        feature_scaler=feature_scaler,
+        scaler_path=scaler_path,
+    )
 
 
-def _print_summary(summaries: dict[str, Any]) -> None:
-    """Print a compact, aligned method comparison table."""
-    print("\nMethod            Top-1 [95% CI]          Mean rank   Spearman   Tie rate")
-    for method in METHODS:
+def _print_summary(summaries: dict[str, Any], methods: Sequence[str]) -> None:
+    """Print a compact comparison table for available methods and sanity rows."""
+    print("\nMethod                 Top-1 [95% CI]          Top-2   Mean rank   Spearman   Tie   ms/scene")
+    for method in methods:
         result = summaries[method]
-        low, high = result["top1_bootstrap_ci"]
+        low, high = result["top1_ci"]
         print(
-            f"{method:16s} "
+            f"{method:22s} "
             f"{result['top1_accuracy']:.3f} [{low:.3f}, {high:.3f}]   "
+            f"{result['top2_accuracy']:.3f}   "
             f"{result['mean_rank_of_target_best']:.3f}      "
             f"{result['mean_per_scene_spearman']:.3f}      "
-            f"{result['tie_rate']:.3f}"
+            f"{result['tie_rate']:.3f}   "
+            f"{result['mean_ms_per_scene']:.3f}"
         )
-        if method == "random":
+        print(
+            f"  any tied target best: {result['top1_any_tied_accuracy']:.3f}; "
+            f"95% CI [{result['top1_any_tied_ci'][0]:.3f}, "
+            f"{result['top1_any_tied_ci'][1]:.3f}]"
+        )
+        if "analytic_random_metrics" in result:
+            analytic = result["analytic_random_metrics"]
+            empirical = result["empirical_random_runs"]
             print(
-                f"  random analytic Top-1={result['analytic_top1_accuracy']:.3f}; "
-                f"empirical over {result['empirical_runs']} runs"
+                f"  random analytic top1/top2="
+                f"{analytic['top1']:.3f}/{analytic['top2']:.3f}; "
+                f"empirical top1={empirical['top1_mean']:.3f}"
+                f"+/-{empirical['top1_std']:.3f}"
             )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse evaluation CLI arguments."""
     parser = argparse.ArgumentParser(
         description="Evaluate contrastive embeddings for hypothesis consensus."
     )
-    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--data", type=Path, default=None)
-    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--out", "--output", dest="output", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
-    return parser.parse_args()
+    parser.add_argument("--methods", nargs="+", default=["all"])
+    parser.add_argument("--baselines-only", action="store_true")
+    parser.add_argument(
+        "--scaler",
+        "--feature-scaler",
+        dest="feature_scaler",
+        type=Path,
+        default=None,
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     """Load model/configuration and run the test evaluation pipeline."""
-    arguments = parse_args()
+    arguments = parse_args(argv)
     config = load_config(arguments.config)
     evaluation_config = _mapping(config, "evaluation")
     data_config = _mapping(config, "data")
@@ -666,10 +944,30 @@ def main() -> None:
         raise ValueError(
             f"data.num_hypotheses must be {K_HYPOTHESES} for this evaluator."
         )
+    requested_methods = [
+        method
+        for value in arguments.methods
+        for method in str(value).split(",")
+        if method
+    ]
+    if requested_methods == ["all"]:
+        methods = list(METHODS)
+    else:
+        methods = requested_methods
+    if arguments.baselines_only:
+        methods = [method for method in methods if method != "gnn"]
+    if not methods:
+        raise ValueError("No evaluation methods remain after applying --baselines-only.")
+    unknown_methods = sorted(set(methods) - set(METHODS))
+    if unknown_methods:
+        raise ValueError(f"Unknown evaluation method(s): {unknown_methods}.")
+
     data_dir = arguments.data or data_config.get("test_dir")
     if data_dir is None:
         raise ValueError("Provide --data or configure data.test_dir.")
     output_dir = arguments.output or paths_config.get("results_dir", "results")
+    output_dir = _resolve_path(output_dir)
+    scaler_path = arguments.feature_scaler or paths_config.get("feature_scaler")
     hardware_config = _mapping(config, "hardware")
     configured_device = arguments.device or hardware_config.get("device", "auto")
     if configured_device == "auto":
@@ -684,7 +982,25 @@ def main() -> None:
     seed = arguments.seed
     if seed is None:
         seed = int(reproducibility.get("seed", experiment.get("seed", 0)))
-    model = load_model(arguments.checkpoint, config, device)
+    model: GraphContrastiveModel | None = None
+    if "gnn" in methods:
+        checkpoint_path = arguments.checkpoint
+        if checkpoint_path is None:
+            checkpoint_dir = paths_config.get("checkpoint_dir", "checkpoints")
+            checkpoint_path = _resolve_path(checkpoint_dir) / "contrastive_best.pt"
+        model = load_model(_resolve_path(checkpoint_path), config, device)
+
+    feature_scaler: FeatureScaler | None = None
+    if "feature_stats_global" in methods:
+        if scaler_path is None:
+            raise ValueError(
+                "feature_stats_global requires a train-fitted scaler. "
+                "Provide --scaler or configure paths.feature_scaler."
+            )
+        scaler_path = _resolve_path(scaler_path)
+        feature_scaler = FeatureScaler.from_json(scaler_path)
+    else:
+        scaler_path = None
     target_config = _mapping(config, "similarity_target")
     target_sigma_t = float(target_config.get("sigma_translation", 1.0))
     target_sigma_r = float(target_config.get("sigma_rotation", 1.0))
@@ -692,28 +1008,30 @@ def main() -> None:
     aggregation = str(
         consensus_config.get("aggregation", evaluation_config.get("aggregation", "mean"))
     )
-    batch_size = int(evaluation_config.get("batch_size", 16))
-    num_workers = int(evaluation_config.get("num_workers", 0))
     evaluate_dataset(
         model=model,
-        data_dir=data_dir,
+        data_dir=_resolve_path(data_dir),
         output_dir=output_dir,
         device=device,
+        methods=methods,
         seed=seed,
-        batch_size=batch_size,
-        num_workers=num_workers,
         random_runs=int(
             baselines_config.get(
                 "random_runs",
-                evaluation_config.get("random_runs", 1000),
+                evaluation_config.get("random_runs", 100),
             )
         ),
         n_boot=int(evaluation_config.get("n_boot", 2000)),
         alpha=float(evaluation_config.get("alpha", 0.05)),
         consensus_metric=metric,
         aggregation=aggregation,
+        feature_metric=str(baselines_config.get("feature_metric", "euclidean")),
+        feature_aggregation=str(
+            baselines_config.get("feature_aggregation", aggregation)
+        ),
         sigma_translation=target_sigma_t,
         sigma_rotation=target_sigma_r,
+        pose_combine=str(baselines_config.get("pose_combine", "normalized_quadrature")),
         pose_sigma_t=float(
             baselines_config.get(
                 "pose_sigma_t",
@@ -726,6 +1044,11 @@ def main() -> None:
                 evaluation_config.get("pose_sigma_r", target_sigma_r),
             )
         ),
+        pose_alpha=float(baselines_config.get("pose_alpha", 1.0)),
+        pose_beta=float(baselines_config.get("pose_beta", 1.0)),
+        feature_scaler=feature_scaler,
+        scaler_path=scaler_path,
+        config_snapshot=config,
     )
 
 

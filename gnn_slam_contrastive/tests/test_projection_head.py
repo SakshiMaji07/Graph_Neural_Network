@@ -53,8 +53,10 @@ def test_projection_head_rejects_invalid_configuration(
     kwargs: dict[str, object],
     message: str,
 ) -> None:
+    config = {"in_dim": 8}
+    config.update(kwargs)
     with pytest.raises(ValueError, match=message):
-        ProjectionHead(in_dim=8, **kwargs)
+        ProjectionHead(**config)
 
 
 @pytest.mark.parametrize(
